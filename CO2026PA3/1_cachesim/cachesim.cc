@@ -6,6 +6,17 @@
 #include <iostream>
 #include <iomanip>
 
+#include <map>
+#include <cstdint>
+
+// ----- [上機考好記神招] -----
+// 用 Tag 指標的記憶體位址當作 Key，記錄它最後被使用的時間
+static std::map<uint64_t*, uint64_t> lru_table; 
+// 針對 Fully Associative Cache 使用的 LRU table
+static std::map<uint64_t, uint64_t> fa_lru_table; 
+static uint64_t global_time = 0; // 全域計時器
+// ----------------------------
+
 cache_sim_t::cache_sim_t(size_t _sets, size_t _ways, size_t _linesz, const char* _name)
 : sets(_sets), ways(_ways), linesz(_linesz), name(_name), log(false)
 {
@@ -106,20 +117,44 @@ uint64_t* cache_sim_t::check_tag(uint64_t addr)
   size_t idx = (addr >> idx_shift) & (sets-1);
   size_t tag = (addr >> idx_shift) | VALID;
 
-  for (size_t i = 0; i < ways; i++)
+  for (size_t i = 0; i < ways; i++) {
     if (tag == (tags[idx*ways + i] & ~DIRTY)) {
+      // 【修改點】：Hit 的時候，更新該 Block 的時間戳記
+      lru_table[&tags[idx*ways + i]] = ++global_time; 
       return &tags[idx*ways + i];
     }
-
+  }
   return NULL;
 }
 
 uint64_t cache_sim_t::victimize(uint64_t addr)
 {
   size_t idx = (addr >> idx_shift) & (sets-1);
-  size_t way = lfsr.next() % ways;
-  uint64_t victim = tags[idx*ways + way];
-  tags[idx*ways + way] = (addr >> idx_shift) | VALID;
+  
+  // 【修改點】：拔掉原本的 lfsr，改用 LRU 尋找 Victim
+  size_t lru_way = 0;
+  uint64_t min_time = UINT64_MAX; // 設為最大值
+
+  for (size_t i = 0; i < ways; i++) {
+    uint64_t* curr_block = &tags[idx*ways + i];
+    
+    // 條件 1：如果有 Valid == 0 (空位)，直接無條件使用，不需替換
+    if ((*curr_block & VALID) == 0) {
+      lru_way = i;
+      break; 
+    }
+    // 條件 2：找 lru_table 裡時間最小 (最舊) 的
+    if (lru_table[curr_block] < min_time) {
+      min_time = lru_table[curr_block];
+      lru_way = i;
+    }
+  }
+
+  uint64_t victim = tags[idx*ways + lru_way];
+  tags[idx*ways + lru_way] = (addr >> idx_shift) | VALID;
+  
+  // 【修改點】：新的資料放進來，更新時間戳記
+  lru_table[&tags[idx*ways + lru_way]] = ++global_time;
   return victim;
 }
 
@@ -194,7 +229,12 @@ fa_cache_sim_t::fa_cache_sim_t(size_t ways, size_t linesz, const char* name)
 uint64_t* fa_cache_sim_t::check_tag(uint64_t addr)
 {
   auto it = tags.find(addr >> idx_shift);
-  return it == tags.end() ? NULL : &it->second;
+  if (it != tags.end()) {
+    // 【修改點】：Hit 時更新時間
+    fa_lru_table[addr >> idx_shift] = ++global_time;
+    return &it->second;
+  }
+  return NULL;
 }
 
 uint64_t fa_cache_sim_t::victimize(uint64_t addr)
@@ -202,12 +242,26 @@ uint64_t fa_cache_sim_t::victimize(uint64_t addr)
   uint64_t old_tag = 0;
   if (tags.size() == ways)
   {
-    auto it = tags.begin();
-    std::advance(it, lfsr.next() % ways);
-    old_tag = it->second;
-    tags.erase(it);
+    // 【修改點】：空間滿了，尋找最舊的 Tag 刪除
+    auto lru_it = tags.begin();
+    uint64_t min_time = UINT64_MAX;
+    
+    for (auto it = tags.begin(); it != tags.end(); ++it) {
+        if (fa_lru_table[it->first] < min_time) {
+            min_time = fa_lru_table[it->first];
+            lru_it = it;
+        }
+    }
+    old_tag = lru_it->second;
+    tags.erase(lru_it);
+    fa_lru_table.erase(lru_it->first); // 記得清掉舊時間
   }
-  tags[addr >> idx_shift] = (addr >> idx_shift) | VALID;
+  
+  uint64_t tag_key = addr >> idx_shift;
+  tags[tag_key] = tag_key | VALID;
+  // 【修改點】：寫入新時間
+  fa_lru_table[tag_key] = ++global_time;
+  
   return old_tag;
 }
 
